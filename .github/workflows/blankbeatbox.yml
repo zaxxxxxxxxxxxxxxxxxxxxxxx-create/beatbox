@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Hum & Beatbox to Music Converter</title>
+    <style>
+        :root {
+            --bg: #121212;
+            --text: #e0e0e0;
+            --accent: #00ff9d;
+            --secondary: #ff0055;
+            --snare: #00ccff;
+        }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: var(--bg);
+            color: var(--text);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            overflow: hidden;
+        }
+        h1 { margin-bottom: 10px; font-weight: 300; letter-spacing: 2px; font-size: 1.8rem; text-align: center; }
+        p { color: #888; margin-bottom: 30px; text-align: center; font-size: 0.9rem; }
+        
+        #controls {
+            margin-bottom: 20px;
+            z-index: 10;
+        }
+        
+        button {
+            background: transparent;
+            color: var(--accent);
+            border: 2px solid var(--accent);
+            padding: 15px 30px;
+            font-size: 1.2rem;
+            cursor: pointer;
+            border-radius: 50px;
+            transition: all 0.3s ease;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            font-weight: bold;
+            outline: none;
+        }
+        
+        button:hover {
+            background: var(--accent);
+            color: var(--bg);
+            box-shadow: 0 0 20px var(--accent);
+        }
+
+        button.active {
+            background: var(--secondary);
+            border-color: var(--secondary);
+            color: white;
+            box-shadow: 0 0 20px var(--secondary);
+        }
+
+        #visualizer {
+            width: 90%;
+            height: 200px;
+            background: rgba(255,255,255,0.05);
+            border-radius: 10px;
+            position: relative;
+            max-width: 600px;
+        }
+
+        #status {
+            margin-top: 20px;
+            font-size: 0.9rem;
+            height: 20px;
+            color: var(--accent);
+        }
+
+        .indicators {
+            display: flex;
+            gap: 20px;
+            margin-top: 20px;
+        }
+
+        .indicator {
+            width: 15px;
+            height: 15px;
+            border-radius: 50%;
+            background: #333;
+            display: inline-block;
+            transition: transform 0.1s;
+            position: relative;
+        }
+        .indicator span {
+            display: block;
+            position: absolute;
+            top: 25px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 60px;
+            text-align: center;
+            font-size: 0.8rem;
+            color: #666;
+        }
+
+        .indicator.active-melody { background: var(--accent); transform: scale(1.5); box-shadow: 0 0 10px var(--accent); }
+        .indicator.active-kick { background: var(--secondary); transform: scale(1.5); box-shadow: 0 0 10px var(--secondary); }
+        .indicator.active-snare { background: var(--snare); transform: scale(1.5); box-shadow: 0 0 10px var(--snare); }
+
+    </style>
+</head>
+<body>
+
+    <h1>BEATBOX & HUM</h1>
+    <p>Hum for melody, "Puh" for kick, "Tsh" for snare.</p>
+
+    <div id="controls">
+        <button id="startBtn">Start Listening</button>
+    </div>
+
+    <canvas id="visualizer"></canvas>
+
+    <div class="indicators">
+        <div id="ind-kick" class="indicator"><span>Kick</span></div>
+        <div id="ind-melody" class="indicator"><span>Melody</span></div>
+        <div id="ind-snare" class="indicator"><span>Snare</span></div>
+    </div>
+    
+    <div id="status">Ready</div>
+
+<script>
+/**
+ * AUDIO ENGINE
+ */
+let audioCtx;
+let analyser;
+let microphone;
+let isRunning = false;
+let animationId;
+let noteTimer;
+
+// Tuning & Detection Parameters
+const BUFF_SIZE = 2048;
+const CONFIDENCE_THRESHOLD = 0.93; // High confidence for humming
+const VOLUME_THRESHOLD = 0.08; // Minimum volume to trigger anything
+const BEAT_DECAY = 150; // ms between drum hits
+let lastBeatTime = 0;
+
+// Musical Scale (C Major Pentatonic)
+const SCALE = [
+    130.81, 146.83, 164.81, 196.00, 220.00, // C3...
+    261.63, 293.66, 329.63, 392.00, 440.00, // C4...
+    523.25, 587.33, 659.25, 783.99, 880.00  // C5...
+];
+
+// UI Elements
+const startBtn = document.getElementById('startBtn');
+const canvas = document.getElementById('visualizer');
+const canvasCtx = canvas.getContext('2d');
+const statusDiv = document.getElementById('status');
+const indKick = document.getElementById('ind-kick');
+const indSnare = document.getElementById('ind-snare');
+const indMelody = document.getElementById('ind-melody');
+
+// Canvas sizing
+canvas.width = 600;
+canvas.height = 200;
+
+startBtn.addEventListener('click', toggleAudio);
+
+async function toggleAudio() {
+    if (isRunning) {
+        // Stop
+        if (audioCtx) audioCtx.suspend();
+        isRunning = false;
+        startBtn.textContent = "Start Listening";
+        startBtn.classList.remove('active');
+        if(animationId) cancelAnimationFrame(animationId);
+        statusDiv.textContent = "Stopped";
+        return;
+    }
+
+    // Start
+    try {
+        // Initialize Audio Context on user gesture to satisfy browser policies
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        
+        // Always try to resume, as browsers often suspend contexts in iframes
+        if (audioCtx.state === 'suspended') {
+            await audioCtx.resume();
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({ 
+            audio: { 
+                echoCancellation: false, 
+                noiseSuppression: false, 
+                autoGainControl: false 
+            } 
+        });
+
+        microphone = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = BUFF_SIZE;
+        microphone.connect(analyser);
+
+        isRunning = true;
+        startBtn.textContent = "Stop Listening";
+        startBtn.classList.add('active');
+        statusDiv.textContent = "Listening...";
+        
+        analyzeLoop();
+
+    } catch (err) {
+        console.error(err);
+        statusDiv.textContent = "Error: Microphone access denied.";
+        alert("Microphone access denied. If you are on a website, please ensure the site has permission to use the microphone.");
+    }
+}
+
+// Main Analysis Loop
+function analyzeLoop() {
+    if (!isRunning) return;
+
+    const timeDomainData = new Float32Array(analyser.fftSize);
+    const frequencyData = new Uint8Array(analyser.frequencyBinCount);
+    
+    analyser.getFloatTimeDomainData(timeDomainData);
+    analyser.getByteFrequencyData(frequencyData);
+
+    // 1. Calculate RMS Volume (Loudness)
+    let rootMeanSquare = 0;
+    for (let i = 0; i < timeDomainData.length; i++) {
+        rootMeanSquare += timeDomainData[i] * timeDomainData[i];
+    }
+    rootMeanSquare = Math.sqrt(rootMeanSquare / timeDomainData.length);
+
+    // 2. Pitch Detection (AutoCorrelation)
+    const pitchData = autoCorrelate(timeDomainData, audioCtx.sampleRate);
+    
+    const now = Date.now();
+
+    // LOGIC: Discriminate between Hum (Tonal) and Beat (Percussive)
+    
+    if (rootMeanSquare > VOLUME_THRESHOLD) {
+        
+        // If the sound has a very clear pitch, it's a HUM
+        if (pitchData.confidence > CONFIDENCE_THRESHOLD) {
+            playSynth(pitchData.pitch);
+            visualize('melody');
+        } 
+        // If pitch confidence is low but volume is high, it's likely a BEAT
+        else if (now - lastBeatTime > BEAT_DECAY) {
+            const centroid = getSpectralCentroid(frequencyData);
+            
+            // Heuristic: Lower centroid = Kick, Higher = Snare
+            if (centroid < 40) {
+                triggerKick();
+                visualize('kick');
+            } else {
+                triggerSnare();
+                visualize('snare');
+            }
+            lastBeatTime = now;
+        }
+    }
+
+    drawWaveform(timeDomainData, pitchData.confidence > CONFIDENCE_THRESHOLD);
+    animationId = requestAnimationFrame(analyzeLoop);
+}
+
+// --------------------------------------------------------
+// AUDIO SYNTHESIS FUNCTIONS
+// --------------------------------------------------------
+
+let currentOscillator = null;
+let currentGain = null;
+
+function playSynth(frequency) {
+    const note = quantizeNote(frequency);
+    
+    // Optimize: If playing same note, don't restart
+    if (currentOscillator && Math.abs(currentOscillator.frequency.value - note) < 1) return;
+
+    // Glissando (slide) to new note if already playing
+    if (currentOscillator) {
+        currentOscillator.frequency.setTargetAtTime(note, audioCtx.currentTime, 0.05);
+    } else {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        
+        osc.type = 'sine';
+        osc.frequency.value = note;
+        
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        
+        osc.start();
+        gain.gain.setValueAtTime(0, audioCtx.currentTime);
+        gain.gain.linearRampToValueAtTime(0.3, audioCtx.currentTime + 0.1);
+        
+        currentOscillator = osc;
+        currentGain = gain;
+    }
+    
+    // Silence timer
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => {
+        if (currentGain) {
+            currentGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.1);
+            setTimeout(() => {
+                if(currentOscillator) {
+                    try { currentOscillator.stop(); } catch(e){}
+                }
+                currentOscillator = null;
+                currentGain = null;
+            }, 200);
+        }
+    }, 150);
+}
+
+function triggerKick() {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    
+    osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.5);
+    
+    gain.gain.setValueAtTime(1, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.5);
+    
+    osc.start(audioCtx.currentTime);
+    osc.stop(audioCtx.currentTime + 0.5);
+}
+
+function triggerSnare() {
+    const bufferSize = audioCtx.sampleRate * 0.1; // 100ms noise
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+        data[i] = Math.random() * 2 - 1;
+    }
+
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+    
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'highpass';
+    filter.frequency.value = 1000;
+    
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(0.7, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+    
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    
+    noise.start();
+}
+
+// --------------------------------------------------------
+// MATH & HELPER FUNCTIONS
+// --------------------------------------------------------
+
+function autoCorrelate(buffer, sampleRate) {
+    let size = buffer.length;
+    let rms = 0;
+
+    for (let i = 0; i < size; i++) {
+        const val = buffer[i];
+        rms += val * val;
+    }
+    rms = Math.sqrt(rms / size);
+    if (rms < 0.01) return { pitch: 0, confidence: 0 }; 
+
+    let r1 = 0, r2 = size - 1, thres = 0.2;
+    for (let i = 0; i < size / 2; i++) {
+        if (Math.abs(buffer[i]) < thres) { r1 = i; break; }
+    }
+    for (let i = 1; i < size / 2; i++) {
+        if (Math.abs(buffer[size - i]) < thres) { r2 = size - i; break; }
+    }
+
+    buffer = buffer.slice(r1, r2);
+    size = buffer.length;
+
+    const c = new Array(size).fill(0);
+    for (let i = 0; i < size; i++) {
+        for (let j = 0; j < size - i; j++) {
+            c[i] = c[i] + buffer[j] * buffer[j + i];
+        }
+    }
+
+    let d = 0; while (c[d] > c[d + 1]) d++;
+    let maxval = -1, maxpos = -1;
+    for (let i = d; i < size; i++) {
+        if (c[i] > maxval) {
+            maxval = c[i];
+            maxpos = i;
+        }
+    }
+    let T0 = maxpos;
+
+    let x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1];
+    let a = (x1 + x3 - 2 * x2) / 2;
+    let b = (x3 - x1) / 2;
+    if (a) T0 = T0 - b / (2 * a);
+
+    return { 
+        pitch: sampleRate / T0, 
+        confidence: maxval / c[0] 
+    };
+}
+
+function quantizeNote(freq) {
+    return SCALE.reduce((prev, curr) => 
+        Math.abs(curr - freq) < Math.abs(prev - freq) ? curr : prev
+    );
+}
+
+function getSpectralCentroid(freqData) {
+    let numerator = 0;
+    let denominator = 0;
+    for (let i = 0; i < freqData.length; i++) {
+        numerator += i * freqData[i];
+        denominator += freqData[i];
+    }
+    return denominator === 0 ? 0 : numerator / denominator;
+}
+
+// --------------------------------------------------------
+// VISUALIZATION
+// --------------------------------------------------------
+
+function drawWaveform(data, isTonal) {
+    canvasCtx.fillStyle = 'rgb(20, 20, 20)';
+    canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
+    canvasCtx.lineWidth = 2;
+    canvasCtx.strokeStyle = isTonal ? '#00ff9d' : '#ff0055';
+    canvasCtx.beginPath();
+    
+    const sliceWidth = canvas.width * 1.0 / data.length;
+    let x = 0;
+    
+    for(let i = 0; i < data.length; i++) {
+        const v = data[i] * 5; 
+        const y = (canvas.height / 2) + (v * canvas.height / 2);
+        
+        if(i === 0) canvasCtx.moveTo(x, y);
+        else canvasCtx.lineTo(x, y);
+        
+        x += sliceWidth;
+    }
+    canvasCtx.lineTo(canvas.width, canvas.height / 2);
+    canvasCtx.stroke();
+}
+
+function visualize(type) {
+    indKick.classList.remove('active-kick');
+    indSnare.classList.remove('active-snare');
+    indMelody.classList.remove('active-melody');
+    
+    if(type === 'kick') {
+        indKick.classList.add('active-kick');
+        setTimeout(() => indKick.classList.remove('active-kick'), 100);
+    } else if (type === 'snare') {
+        indSnare.classList.add('active-snare');
+        setTimeout(() => indSnare.classList.remove('active-snare'), 100);
+    } else if (type === 'melody') {
+        indMelody.classList.add('active-melody');
+        setTimeout(() => indMelody.classList.remove('active-melody'), 100);
+    }
+}
+</script>
+</body>
+</html>
